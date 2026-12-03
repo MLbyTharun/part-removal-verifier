@@ -1,0 +1,14 @@
+# Runtime
+ultralytics>=8.3.0
+opencv-python>=4.10.0
+numpy>=1.26
+python-dotenv>=1.0.1
+httpx>=0.27.0
+
+# ByteTrack assignment and ONNX model inference support.
+# (Use onnxruntime-gpu instead of onnxruntime if you need GPU ONNX inference.)
+lap>=0.5.12
+onnxruntime>=1.18.0
+
+# Test suite
+pytest>=8.2.0

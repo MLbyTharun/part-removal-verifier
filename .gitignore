@@ -1,0 +1,32 @@
+# Secrets and local configuration
+.env
+.env.local
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+build/
+dist/
+.venv/
+venv/
+env/
+
+# Test and tooling caches
+.pytest_cache/
+.coverage
+htmlcov/
+.mypy_cache/
+.ruff_cache/
+
+# Runtime artifacts
+outputs/
+*.mp4
+*.avi
+*.mkv
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
