@@ -13,7 +13,6 @@ from dotenv import dotenv_values
 REQUIRED_KEYS = (
     "YOLO_MODEL_PATH",
     "VLM_BASE_URL",
-    "VLM_API_KEY",
     "VLM_MODEL",
     "PART_ANCHOR_MAP",
 )
@@ -27,6 +26,8 @@ DEFAULTS = {
     "VLM_TIMEOUT_SEC": "30",
     "VLM_MIN_CONFIDENCE": "0.75",
     "VLM_REASONING_EFFORT": "",
+    "VLM_MAX_TOKENS": "512",
+    "VLM_MAX_IMAGE_EDGE": "768",
     "MIN_SHARPNESS": "80.0",
     "MIN_ANCHOR_BOX_PX": "48",
     "MAX_OCCLUSION_OVERLAP": "0.15",
@@ -34,8 +35,15 @@ DEFAULTS = {
     "MIN_PRESENT_FRAMES": "5",
     "MIN_ABSENT_FRAMES": "6",
     "VERIFY_COOLDOWN_SEC": "2.0",
+    "MAX_WINDOW_GAP_SEC": "5.0",
     "OUTPUT_DIR": "./outputs",
 }
+
+# Reasoning/thinking VLMs spend tokens on hidden reasoning before the JSON
+# answer. When reasoning is enabled and the operator has not chosen an
+# explicit VLM_MAX_TOKENS, use a larger safe default so the verdict is not
+# truncated mid-object.
+VLM_REASONING_MAX_TOKENS_DEFAULT = "2048"
 
 
 class ConfigError(ValueError):
@@ -60,6 +68,8 @@ class Config:
     vlm_timeout_sec: float
     vlm_min_confidence: float
     vlm_reasoning_effort: str | None
+    vlm_max_tokens: int
+    vlm_max_image_edge: int
 
     min_sharpness: float
     min_anchor_box_px: int
@@ -68,6 +78,7 @@ class Config:
     min_present_frames: int
     min_absent_frames: int
     verify_cooldown_sec: float
+    max_window_gap_sec: float
     output_dir: Path
 
     @property
@@ -101,6 +112,9 @@ class Config:
             "vlm_api_key": "***" if self.vlm_api_key else "<empty>",
             "vlm_timeout_sec": self.vlm_timeout_sec,
             "vlm_min_confidence": self.vlm_min_confidence,
+            "vlm_reasoning_effort": self.vlm_reasoning_effort,
+            "vlm_max_tokens": self.vlm_max_tokens,
+            "vlm_max_image_edge": self.vlm_max_image_edge,
             "min_sharpness": self.min_sharpness,
             "min_anchor_box_px": self.min_anchor_box_px,
             "max_occlusion_overlap": self.max_occlusion_overlap,
@@ -108,6 +122,7 @@ class Config:
             "min_present_frames": self.min_present_frames,
             "min_absent_frames": self.min_absent_frames,
             "verify_cooldown_sec": self.verify_cooldown_sec,
+            "max_window_gap_sec": self.max_window_gap_sec,
             "output_dir": str(self.output_dir),
         }
 
@@ -143,7 +158,9 @@ def load_config(
 
     yolo_model_path = _parse_model_path(_required(values, "YOLO_MODEL_PATH"))
     vlm_base_url = _parse_base_url(_required(values, "VLM_BASE_URL"))
-    vlm_api_key = _required(values, "VLM_API_KEY")
+    # Local llama.cpp/vLLM/Ollama servers frequently run without auth. An
+    # empty key is valid: the verifier then omits the Authorization header.
+    vlm_api_key = values.get("VLM_API_KEY", "").strip()
     vlm_model = _required(values, "VLM_MODEL")
     part_anchor_map = _parse_part_anchor_map(
         _required(values, "PART_ANCHOR_MAP")
@@ -201,6 +218,17 @@ def load_config(
             values, "VLM_MIN_CONFIDENCE", minimum=0.0, maximum=1.0
         ),
         vlm_reasoning_effort=reasoning or None,
+        vlm_max_tokens=_int_value(
+            values,
+            "VLM_MAX_TOKENS",
+            minimum=1,
+            default=(
+                VLM_REASONING_MAX_TOKENS_DEFAULT if reasoning else None
+            ),
+        ),
+        vlm_max_image_edge=_int_value(
+            values, "VLM_MAX_IMAGE_EDGE", minimum=0
+        ),
         min_sharpness=_float_value(
             values, "MIN_SHARPNESS", minimum=0.0
         ),
@@ -221,6 +249,9 @@ def load_config(
         ),
         verify_cooldown_sec=_float_value(
             values, "VERIFY_COOLDOWN_SEC", minimum=0.0
+        ),
+        max_window_gap_sec=_float_value(
+            values, "MAX_WINDOW_GAP_SEC", minimum=0.0
         ),
         output_dir=Path(
             values.get("OUTPUT_DIR", DEFAULTS["OUTPUT_DIR"])
@@ -322,8 +353,11 @@ def _int_value(
     *,
     minimum: int | None = None,
     maximum: int | None = None,
+    default: str | None = None,
 ) -> int:
-    raw = values.get(key, DEFAULTS.get(key, ""))
+    raw = values.get(
+        key, default if default is not None else DEFAULTS.get(key, "")
+    )
     try:
         number = int(raw)
     except (TypeError, ValueError) as exc:

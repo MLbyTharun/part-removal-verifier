@@ -21,6 +21,42 @@ class ModelNotFoundError(DetectorError):
     """The configured YOLO weights do not exist on disk."""
 
 
+def validate_model_class_names(config: Config, names: Any) -> None:
+    """Verify every configured class exists in the loaded YOLO model.
+
+    Ultralytics exposes ``model.names`` either as ``{index: name}`` (the
+    common case) or as a list/tuple of names. An empty/absent name table is
+    tolerated because some custom exports do not publish one; in that case
+    the runtime detector results still use whatever names the model emits.
+    """
+
+    if isinstance(names, dict):
+        available = [str(value) for value in names.values()]
+    elif isinstance(names, (list, tuple)):
+        available = [str(value) for value in names]
+    else:
+        return
+
+    if not available:
+        return
+
+    required = set(config.part_anchor_map)
+    required.update(config.part_anchor_map.values())
+    required.update(config.occluder_classes)
+    missing = sorted(required - set(available))
+    if not missing:
+        return
+
+    available_label = ", ".join(repr(name) for name in available)
+    missing_label = ", ".join(repr(name) for name in missing)
+    raise DetectorError(
+        "Configured YOLO class name(s) not present in the loaded model: "
+        f"{missing_label}. The model's available classes are: "
+        f"{available_label}. Update PART_ANCHOR_MAP / OCCLUDER_CLASSES in "
+        ".env to match the model's exact class names."
+    )
+
+
 class BaseDetector(ABC):
     """Interface used by the pipeline and by test doubles."""
 
@@ -57,6 +93,12 @@ class UltralyticsDetector(BaseDetector):
             raise DetectorError(
                 f"Could not load the YOLO model at {self._model_path}: {exc}"
             ) from exc
+
+        # Fail fast on class-name typos instead of silently reporting
+        # anchor_not_visible forever at runtime.
+        validate_model_class_names(
+            config, getattr(self._model, "names", None)
+        )
 
     def _validate_model_path(self) -> None:
         if not self._model_path.exists():

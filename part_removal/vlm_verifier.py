@@ -21,6 +21,11 @@ SYSTEM_PROMPT = (
     "You must never guess. Return strict JSON only."
 )
 
+# Explicit labels immediately before each image are important for small
+# 2B-4B local VLMs, which can otherwise mix up the before/after crops.
+BEFORE_IMAGE_LABEL = "Image 1 (BEFORE — part present):"
+AFTER_IMAGE_LABEL = "Image 2 (AFTER — inspect whether part was removed):"
+
 USER_PROMPT_TEMPLATE = """You are given two zoomed-in images of the same mounting area.
 
 Image 1 (BEFORE): the part "{part}" was confidently visible on anchor "{anchor}".
@@ -76,12 +81,16 @@ class OpenAICompatibleVLMVerifier(BaseVLMVerifier):
         # Verification runs in a background thread. Every failure path must
         # return an uncertain result instead of raising into that worker.
         try:
-            before_uri = _to_jpeg_data_uri(before_image)
-            after_uri = _to_jpeg_data_uri(after_image)
+            before_uri = _to_jpeg_data_uri(
+                before_image, self._config.vlm_max_image_edge
+            )
+            after_uri = _to_jpeg_data_uri(
+                after_image, self._config.vlm_max_image_edge
+            )
             payload: dict[str, Any] = {
                 "model": self._config.vlm_model,
                 "temperature": 0.0,
-                "max_tokens": 350,
+                "max_tokens": self._config.vlm_max_tokens,
                 "messages": [
                     {"role": "system", "content": SYSTEM_PROMPT},
                     {
@@ -95,8 +104,16 @@ class OpenAICompatibleVLMVerifier(BaseVLMVerifier):
                                 ),
                             },
                             {
+                                "type": "text",
+                                "text": BEFORE_IMAGE_LABEL,
+                            },
+                            {
                                 "type": "image_url",
                                 "image_url": {"url": before_uri},
+                            },
+                            {
+                                "type": "text",
+                                "text": AFTER_IMAGE_LABEL,
                             },
                             {
                                 "type": "image_url",
@@ -111,10 +128,11 @@ class OpenAICompatibleVLMVerifier(BaseVLMVerifier):
                     self._config.vlm_reasoning_effort
                 )
 
-            headers = {
-                "Content-Type": "application/json",
-                "Authorization": f"Bearer {self._config.vlm_api_key}",
-            }
+            headers = {"Content-Type": "application/json"}
+            if self._config.vlm_api_key:
+                headers["Authorization"] = (
+                    f"Bearer {self._config.vlm_api_key}"
+                )
             timeout = httpx.Timeout(self._config.vlm_timeout_sec)
             with httpx.Client(timeout=timeout) as client:
                 response = client.post(
@@ -224,11 +242,37 @@ def parse_vlm_response(raw: str) -> VLMResult:
     )
 
 
-def _to_jpeg_data_uri(image: NDArray[np.uint8]) -> str:
+def _limit_image_edge(
+    image: NDArray[np.uint8],
+    max_edge: int,
+) -> NDArray[np.uint8]:
+    """Downscale so the longest edge fits ``max_edge`` (0 disables)."""
+
+    if max_edge <= 0:
+        return image
+    height, width = image.shape[:2]
+    longest = max(height, width)
+    if longest <= max_edge:
+        return image
+    scale = max_edge / float(longest)
+    new_width = max(1, int(round(width * scale)))
+    new_height = max(1, int(round(height * scale)))
+    return cv2.resize(
+        image,
+        (new_width, new_height),
+        interpolation=cv2.INTER_AREA,
+    )
+
+
+def _to_jpeg_data_uri(
+    image: NDArray[np.uint8],
+    max_edge: int = 0,
+) -> str:
     if image is None or image.size == 0:
         raise ValueError("Cannot encode an empty image for the VLM.")
+    prepared = _limit_image_edge(image, max_edge)
     success, encoded = cv2.imencode(
-        ".jpg", image, [int(cv2.IMWRITE_JPEG_QUALITY), 92]
+        ".jpg", prepared, [int(cv2.IMWRITE_JPEG_QUALITY), 92]
     )
     if not success:
         raise ValueError("OpenCV failed to JPEG-encode a VLM crop.")

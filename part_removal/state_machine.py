@@ -89,23 +89,29 @@ class PartStateMachine:
         min_present_frames: int,
         min_absent_frames: int,
         verify_cooldown_sec: float,
+        max_window_gap_sec: float = 0.0,
     ) -> None:
         if min_present_frames < 1 or min_absent_frames < 1:
             raise ValueError("Frame thresholds must be at least 1.")
         if verify_cooldown_sec < 0:
             raise ValueError("Verification cooldown cannot be negative.")
+        if max_window_gap_sec < 0:
+            raise ValueError("Window gap cannot be negative.")
 
         self.part_name = part_name
         self.anchor_class = anchor_class
         self.min_present_frames = min_present_frames
         self.min_absent_frames = min_absent_frames
         self.verify_cooldown_sec = verify_cooldown_sec
+        self.max_window_gap_sec = max_window_gap_sec
 
         self.state = PartState.UNKNOWN
         self.absent_frames = 0
         self._present_count = 0
         self._present_best: FrameObservation | None = None
         self._absent_best: FrameObservation | None = None
+        self._present_window_last_at: float | None = None
+        self._absent_window_last_at: float | None = None
 
         self._before_image: NDArray[np.uint8] | None = None
         self._before_sharpness = 0.0
@@ -158,9 +164,16 @@ class PartStateMachine:
         if not observation.part_present:
             self._present_count = 0
             self._present_best = None
+            self._present_window_last_at = None
             return
 
+        if self._window_expired(
+            self._present_window_last_at, observation.timestamp
+        ):
+            self._present_count = 0
+            self._present_best = None
         self._present_count += 1
+        self._present_window_last_at = observation.timestamp
         self._present_best = self._sharpest(
             self._present_best, observation
         )
@@ -180,6 +193,7 @@ class PartStateMachine:
         )
         self._present_count = 0
         self._present_best = None
+        self._present_window_last_at = None
 
         previous = self.state
         self.state = PartState.PRESENT
@@ -193,6 +207,11 @@ class PartStateMachine:
                     "anchor and part visible."
                 ),
                 observation=best,
+                # The baseline crop is the sharpest frame in the window, but
+                # the transition itself happened on the current observation.
+                # Keeping event frame/time current maintains a monotonic log.
+                frame_index=observation.frame_index,
+                timestamp=observation.timestamp,
                 missing_frames=0,
             )
         )
@@ -205,12 +224,24 @@ class PartStateMachine:
         if observation.part_present:
             self.absent_frames = 0
             self._absent_best = None
+            self._absent_window_last_at = None
             self._refresh_before_if_significantly_sharper(observation)
             return
 
+        self._reset_stale_absence_window(
+            observation.timestamp
+        )
         self.absent_frames += 1
+        self._absent_window_last_at = observation.timestamp
         self._absent_best = self._sharpest(self._absent_best, observation)
         if self.absent_frames < self.min_absent_frames:
+            return
+
+        # A VLM "present" disagreement is a completed attempt too. Without
+        # this cooldown check, YOLO can send another request every
+        # MIN_ABSENT_FRAMES (~0.2 s at 30 FPS) while the VLM keeps saying the
+        # part is visible.
+        if not self._cooldown_elapsed(observation.timestamp):
             return
 
         assert self._absent_best is not None
@@ -226,6 +257,7 @@ class PartStateMachine:
             self.state = PartState.PRESENT
             self.absent_frames = 0
             self._absent_best = None
+            self._absent_window_last_at = None
             self._refresh_before_if_significantly_sharper(observation)
             update.transitions.append(
                 self._transition(
@@ -241,19 +273,16 @@ class PartStateMachine:
             )
             return
 
+        self._reset_stale_absence_window(
+            observation.timestamp
+        )
         self.absent_frames += 1
+        self._absent_window_last_at = observation.timestamp
         self._absent_best = self._sharpest(self._absent_best, observation)
         if self.absent_frames < self.min_absent_frames:
             return
 
-        if self._last_attempt_at is None:
-            cooldown_elapsed = True
-        else:
-            cooldown_elapsed = (
-                observation.timestamp - self._last_attempt_at
-                >= self.verify_cooldown_sec
-            )
-        if not cooldown_elapsed:
+        if not self._cooldown_elapsed(observation.timestamp):
             return
 
         assert self._absent_best is not None
@@ -301,7 +330,7 @@ class PartStateMachine:
                     f"for {self.absent_frames} consecutive qualifying frames "
                     f"(threshold {self.min_absent_frames})."
                 ),
-                observation=best_absent,
+                observation=current,
                 missing_frames=self.absent_frames,
             )
         )
@@ -316,7 +345,7 @@ class PartStateMachine:
                     "Zoomed before/after crops queued for asynchronous VLM "
                     "double confirmation."
                 ),
-                observation=best_absent,
+                observation=current,
                 missing_frames=self.absent_frames,
             )
         )
@@ -324,6 +353,7 @@ class PartStateMachine:
 
         self.absent_frames = 0
         self._absent_best = None
+        self._absent_window_last_at = None
 
     def apply_verification(
         self,
@@ -350,6 +380,10 @@ class PartStateMachine:
             )
         elif decision.outcome == FusionOutcome.PRESENT:
             self.state = PartState.PRESENT
+            # A completed "present" attempt also starts the cooldown. This
+            # prevents repeated VLM calls while YOLO keeps missing the part
+            # at an angle but the VLM keeps seeing it.
+            self._last_attempt_at = now
             reason = (
                 f"VLM disagreement rejected the removal candidate. "
                 f"{decision.reason} VLM reason: {vlm_result.reason}"
@@ -367,6 +401,7 @@ class PartStateMachine:
 
         self.absent_frames = 0
         self._absent_best = None
+        self._absent_window_last_at = None
         update.transitions.append(
             StateTransition(
                 previous_state=previous,
@@ -384,6 +419,36 @@ class PartStateMachine:
             )
         )
         return update
+
+    def _window_expired(
+        self,
+        last_observation_at: float | None,
+        now: float,
+    ) -> bool:
+        """Return True when an in-progress evidence window is too old.
+
+        Ignored frames (pan-away, blur, occlusion) never call ``observe``, so
+        the state machine can only notice the gap when the next qualifying
+        frame arrives. A gap longer than ``MAX_WINDOW_GAP_SEC`` invalidates
+        partially accumulated evidence; it never resets a locked PRESENT
+        state, because pan-away is not evidence of removal.
+        """
+
+        if self.max_window_gap_sec <= 0.0 or last_observation_at is None:
+            return False
+        return (now - last_observation_at) > self.max_window_gap_sec
+
+    def _reset_stale_absence_window(self, now: float) -> None:
+        if not self._window_expired(self._absent_window_last_at, now):
+            return
+        self.absent_frames = 0
+        self._absent_best = None
+        self._absent_window_last_at = None
+
+    def _cooldown_elapsed(self, now: float) -> bool:
+        if self._last_attempt_at is None:
+            return True
+        return (now - self._last_attempt_at) >= self.verify_cooldown_sec
 
     def _refresh_before_if_significantly_sharper(
         self,
@@ -418,14 +483,22 @@ class PartStateMachine:
         reason: str,
         observation: FrameObservation,
         missing_frames: int,
+        frame_index: int | None = None,
+        timestamp: float | None = None,
     ) -> StateTransition:
         part = observation.part if observation.part_present else None
         return StateTransition(
             previous_state=previous,
             state=state,
             reason=reason,
-            frame_index=observation.frame_index,
-            timestamp=observation.timestamp,
+            frame_index=(
+                observation.frame_index
+                if frame_index is None
+                else frame_index
+            ),
+            timestamp=(
+                observation.timestamp if timestamp is None else timestamp
+            ),
             anchor_bbox=observation.anchor.bbox_xyxy,
             anchor_confidence=observation.anchor.confidence,
             anchor_track_id=observation.anchor.track_id,

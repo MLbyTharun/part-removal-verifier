@@ -7,13 +7,14 @@ import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Sequence
+from typing import Any, Sequence
 from urllib.parse import urlparse
 
 import cv2
 
 from .config import Config, ConfigError, load_config
 from .detector import DetectorError
+from .frame_grabber import LatestFrameGrabber
 from .pipeline import PartRemovalPipeline
 
 
@@ -23,6 +24,18 @@ class OpenedSource:
     is_file: bool
     fps: float
     description: str
+    grabber: LatestFrameGrabber | None = None
+
+    def read(self) -> tuple[bool, Any]:
+        if self.grabber is not None:
+            return self.grabber.read()
+        return self.capture.read()
+
+    def close(self) -> None:
+        if self.grabber is not None:
+            self.grabber.close()
+        else:
+            self.capture.release()
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -64,6 +77,27 @@ def build_parser() -> argparse.ArgumentParser:
         "--validate-config",
         action="store_true",
         help="Validate .env and class mappings, then exit.",
+    )
+    vlm_mode = parser.add_mutually_exclusive_group()
+    vlm_mode.add_argument(
+        "--sync-vlm",
+        dest="vlm_mode",
+        action="store_const",
+        const="sync",
+        help=(
+            "Wait for each VLM attempt before reading the next frame. "
+            "Default for local video files."
+        ),
+    )
+    vlm_mode.add_argument(
+        "--async-vlm",
+        dest="vlm_mode",
+        action="store_const",
+        const="async",
+        help=(
+            "Never block capture on VLM latency. Default for webcams and "
+            "RTSP/HTTP streams; file mode drains at EOF."
+        ),
     )
     return parser
 
@@ -148,9 +182,16 @@ def _run(config: Config, args: argparse.Namespace) -> int:
     status = 0
     try:
         source_description = source.description
+        sync_vlm = _sync_vlm_for_source(args.vlm_mode, source.is_file)
         pipeline = PartRemovalPipeline(
             config,
             source_description=source_description,
+            sync_vlm=sync_vlm,
+        )
+        pipeline.output.status(
+            "VLM mode: synchronous (one attempt per triggering frame)"
+            if sync_vlm
+            else "VLM mode: asynchronous (capture never blocks)"
         )
         if args.show:
             show_enabled = _try_create_window()
@@ -170,15 +211,20 @@ def _run(config: Config, args: argparse.Namespace) -> int:
 
         stream_start = time.monotonic()
         frame_index = 0
+        last_file_timestamp = 0.0
         while True:
-            ok, frame = source.capture.read()
+            ok, frame = source.read()
             if not ok or frame is None:
                 break
 
             if source.is_file:
                 timestamp = _file_timestamp(
-                    source.capture, frame_index, source.fps
+                    source.capture,
+                    frame_index,
+                    source.fps,
+                    previous=last_file_timestamp,
                 )
+                last_file_timestamp = timestamp
             else:
                 timestamp = time.monotonic() - stream_start
 
@@ -232,7 +278,7 @@ def _run(config: Config, args: argparse.Namespace) -> int:
             except Exception:  # noqa: BLE001 - preserve original error
                 pass
     finally:
-        source.capture.release()
+        source.close()
         if writer is not None:
             writer.release()
         if show_enabled:
@@ -281,23 +327,54 @@ def _open_source(source_arg: str) -> OpenedSource | None:
     fps = capture.get(cv2.CAP_PROP_FPS)
     if not fps or fps <= 0 or fps > 1000:
         fps = 30.0
+    grabber = None if is_file else LatestFrameGrabber(capture)
     return OpenedSource(
         capture=capture,
         is_file=is_file,
         fps=float(fps),
         description=description,
+        grabber=grabber,
     )
+
+
+def _sync_vlm_for_source(
+    requested_mode: str | None,
+    is_file: bool,
+) -> bool:
+    """Resolve the VLM waiting policy.
+
+    Explicit ``--sync-vlm`` / ``--async-vlm`` always wins. Otherwise local
+    files wait per attempt for deterministic retries, while live sources
+    remain asynchronous so capture never lags behind the stream.
+    """
+
+    if requested_mode == "sync":
+        return True
+    if requested_mode == "async":
+        return False
+    return is_file
 
 
 def _file_timestamp(
     capture: cv2.VideoCapture,
     frame_index: int,
     fallback_fps: float,
+    *,
+    previous: float = 0.0,
 ) -> float:
+    """Return a non-decreasing source timestamp.
+
+    ``CAP_PROP_POS_MSEC`` can dip to 0 on some B-frame/container combinations
+    or near EOF. Event order and retry cooldowns must not move backwards, so
+    clamp against the previously emitted timestamp.
+    """
+
     position_ms = capture.get(cv2.CAP_PROP_POS_MSEC)
     if position_ms and position_ms > 0:
-        return float(position_ms) / 1000.0
-    return frame_index / fallback_fps
+        candidate = float(position_ms) / 1000.0
+    else:
+        candidate = frame_index / max(fallback_fps, 1e-9)
+    return max(float(previous), candidate)
 
 
 def _open_video_writer(

@@ -5,10 +5,11 @@ have actually been removed from an assembly. It works on **local video files**,
 **webcams**, and **RTSP/HTTP streams**, and combines:
 
 - **Anchor-tracked YOLO detections** for cheap, continuous temporal evidence.
-- **Zoomed, sharp, uncompressed-view before/after crops** so a small local VLM
-  can inspect the relevant mounting area instead of a tiny part in a full frame.
-- **Asynchronous VLM double confirmation** so live capture and inference never
-  block on HTTP latency.
+- **Zoomed, sharp before/after crops** so a small local VLM can inspect the
+  relevant mounting area instead of a tiny part in a full frame.
+- **Synchronous or asynchronous VLM double confirmation**: local files wait per
+  attempt for deterministic retries, while live capture never blocks on HTTP
+  latency.
 
 The central rule is deliberately strict:
 
@@ -53,12 +54,16 @@ The state machine therefore ignores a frame completely when:
 - The mapped anchor is not detected.
 - The anchor is too small.
 - The anchor crop is too blurry.
-- A configured hand/tool occluder covers too much of the anchor.
+- The combined area of configured hand/tool occluders covers too much of the
+  padded anchor crop.
 
 Ignored frames do not increment the removal counter and do not reset a locked
-`PRESENT` state. This is the key moving-camera safety rule. A VLM job is only
-created after a run of clean, sharp, unobstructed frames in which the anchor is
-visible but the part is not.
+`PRESENT` state. Partially accumulated evidence expires when the next
+qualifying frame arrives after a gap longer than `MAX_WINDOW_GAP_SEC`, so a
+single glitch frame after a long pan-away cannot complete an old window. This
+is the key moving-camera safety rule. A VLM job is only created after a run of
+clean, sharp, unobstructed frames in which the anchor is visible but the part
+is not.
 
 ### Double confirmation
 
@@ -71,11 +76,19 @@ visible but the part is not.
 A VLM call can never create a candidate on its own, and a YOLO absence window
 can never produce `CONFIRMED_REMOVED` without an agreeing VLM answer.
 
-### Live performance
+### File determinism and live performance
 
-VLM HTTP calls run in a background thread pool. The capture loop only submits
-jobs and polls completed futures. For local video files, the CLI waits for all
-in-flight jobs before exiting, so final events and crops are never lost.
+VLM HTTP calls run in a background thread pool. For webcams and RTSP/HTTP
+streams, the capture loop only submits jobs and polls completed futures, so
+inference never builds up behind HTTP latency. A lightweight grabber thread
+also drains the live capture continuously and keeps only the newest frame,
+preventing OpenCV's internal queue from adding multi-second lag.
+
+Local video files default to **synchronous** VLM waiting: after a frame
+dispatches a job, the result is applied before the next frame is read. This
+makes offline runs deterministic and lets a later frame retry an `UNCERTAIN` or
+VLM-`PRESENT` result. Use `--async-vlm` for faster offline throughput if you do
+not need in-video retries; the CLI drains all in-flight jobs at EOF either way.
 
 ---
 
@@ -146,13 +159,26 @@ observation immediately transitions to `VERIFYING` when the VLM job is queued.
   model.
 - A part is considered visible when its center is inside the padded anchor box
   or at least 10% of the part box overlaps that padded area.
-- Sharpness is Laplacian variance of the padded anchor crop — the same zoomed
-  region sent to the VLM. A globally sharp frame with a blurred mounting area is
-  still rejected.
+- Sharpness is Laplacian variance of the padded anchor crop after resizing it
+  to a fixed 256 px reference width. A globally sharp frame with a blurred
+  mounting area is still rejected, and the threshold stays comparable as the
+  camera moves closer or farther away.
+- Occlusion is the union coverage of all configured occluder boxes over the
+  padded anchor crop, so a hand plus a tool cannot bypass the limit by each
+  covering only a small area.
 - The stored "before" image is the sharpest crop from the baseline window. It
   is refreshed during `PRESENT` only when a new crop is at least 10% sharper,
   avoiding image churn.
 - The "after" image is the sharpest crop from the triggering absence window.
+  Event frame indices/timestamps use the current triggering observation while
+  `before_frame_index` / `after_frame_index` continue to identify the sharpest
+  crops.
+- Configured part, anchor, and occluder class names are checked against
+  `model.names` at detector startup. A typo fails fast instead of producing
+  `anchor_not_visible` forever.
+- Every VLM request interleaves explicit `Image 1 (BEFORE...)` and
+  `Image 2 (AFTER...)` labels directly before each image, which is much more
+  reliable for small 2B–4B local models.
 - Attempts are never overwritten: each one has its own `attempt_NNN/` folder.
 
 ---
@@ -168,9 +194,12 @@ observation immediately transitions to `VERIFYING` when the VLM job is queued.
   - Every part class in `PART_ANCHOR_MAP`.
   - Every mapped anchor class.
   - Optionally, occluder classes.
+
+  These names are validated against `model.names` during detector startup.
 - A vision-capable model exposed through an OpenAI-compatible
   `/chat/completions` endpoint. The VLM must accept multiple `image_url` image
-  parts in one user message.
+  parts interleaved with text in one user message. Local servers may run with
+  authentication disabled; leave `VLM_API_KEY` empty in that case.
 - OpenCV with GUI support only if you use `--show`. Headless servers should use
   `opencv-python-headless` instead of `opencv-python`.
 
@@ -248,26 +277,32 @@ the `.env` file’s directory.
 | Variable | Default | Purpose |
 |---|---:|---|
 | `VLM_BASE_URL` | required | OpenAI-compatible base URL; `/chat/completions` is appended if needed. |
-| `VLM_API_KEY` | required | Real key or a placeholder for local servers. |
+| `VLM_API_KEY` | empty | Optional real key or placeholder. Empty omits the `Authorization` header for no-auth local servers. |
 | `VLM_MODEL` | required | Server-side vision model name. |
 | `VLM_TIMEOUT_SEC` | `30` | Total HTTP timeout for one verification. |
 | `VLM_MIN_CONFIDENCE` | `0.75` | Required confidence for accepting VLM `removed` or `present`. |
 | `VLM_REASONING_EFFORT` | empty | Optional field sent only when non-empty. |
+| `VLM_MAX_TOKENS` | `512` | Completion-token cap. If omitted while reasoning is enabled, the default becomes `2048`. |
+| `VLM_MAX_IMAGE_EDGE` | `768` | Downscale crops whose longest edge exceeds this value; `0` disables resizing. |
 
 The API key is never printed or written to event files; the configuration
-summary shows `***`.
+summary shows `***` or `<empty>`. `VLM_MAX_TOKENS` must leave room for hidden
+reasoning plus the final JSON object. Reasoning/thinking models often need
+`2048` or more; a truncated response safely becomes `UNCERTAIN`, but it cannot
+confirm a removal.
 
 ### Frame quality and temporal thresholds
 
 | Variable | Default | Purpose |
 |---|---:|---|
-| `MIN_SHARPNESS` | `80.0` | Laplacian variance threshold on the padded anchor crop. |
+| `MIN_SHARPNESS` | `80.0` | Laplacian variance threshold on the padded anchor crop, scale-normalized to 256 px width. |
 | `MIN_ANCHOR_BOX_PX` | `48` | Minimum anchor crop width and height in pixels. |
-| `MAX_OCCLUSION_OVERLAP` | `0.15` | Maximum anchor fraction covered by a single occluder. |
+| `MAX_OCCLUSION_OVERLAP` | `0.15` | Maximum fraction of the padded anchor crop covered by the union of all occluders. |
 | `CROP_PADDING_RATIO` | `0.15` | Padding around anchor for quality and VLM crops. |
 | `MIN_PRESENT_FRAMES` | `5` | Consecutive usable frames required to lock `PRESENT`. |
 | `MIN_ABSENT_FRAMES` | `6` | Consecutive usable missing-part frames required to verify. |
-| `VERIFY_COOLDOWN_SEC` | `2.0` | Minimum delay before retrying after `UNCERTAIN`. |
+| `VERIFY_COOLDOWN_SEC` | `2.0` | Minimum delay before retrying after `UNCERTAIN` or a confident VLM `present`. |
+| `MAX_WINDOW_GAP_SEC` | `5.0` | Discard partial evidence after a gap longer than this; `0` disables expiry. |
 | `OUTPUT_DIR` | `./outputs` | Root directory for events and crops. |
 
 `--output-dir DIR` overrides `OUTPUT_DIR` for one run.
@@ -295,10 +330,13 @@ VLM_API_KEY=ollama
 VLM_MODEL=qwen2.5vl:7b
 VLM_TIMEOUT_SEC=45
 VLM_MIN_CONFIDENCE=0.8
+VLM_MAX_TOKENS=1024
+VLM_MAX_IMAGE_EDGE=768
 ```
 
-Ollama ignores the placeholder key but the configuration requires a non-empty
-value. Adjust the tag to a vision model you have pulled.
+Ollama accepts any placeholder key; `VLM_API_KEY` may also be left empty when
+the server has no authentication. Adjust the tag to a vision model you have
+pulled.
 
 ### vLLM / llama.cpp with Qwen2.5-VL
 
@@ -326,11 +364,15 @@ VLM_API_KEY=local-placeholder
 VLM_MODEL=Qwen/Qwen2.5-VL-7B-Instruct
 VLM_TIMEOUT_SEC=60
 VLM_MIN_CONFIDENCE=0.8
+VLM_MAX_TOKENS=1024
+VLM_MAX_IMAGE_EDGE=768
 ```
 
 For llama.cpp use `http://localhost:8080/v1` and the model name printed by that
 server. If your server exposes a full `/chat/completions` URL in
-`VLM_BASE_URL`, the client will not append a second path.
+`VLM_BASE_URL`, the client will not append a second path. Keep the longest image
+edge bounded (`768` is a good default) to avoid overflowing a small llama.cpp
+context with two large crops.
 
 ### Hosted OpenAI-compatible API
 
@@ -341,7 +383,13 @@ VLM_MODEL=a-vision-capable-model-name
 VLM_TIMEOUT_SEC=30
 VLM_MIN_CONFIDENCE=0.85
 VLM_REASONING_EFFORT=
+VLM_MAX_TOKENS=512
+VLM_MAX_IMAGE_EDGE=768
 ```
+
+With reasoning enabled, set `VLM_MAX_TOKENS=2048` or higher; when the variable
+is omitted entirely, the application already raises its default to `2048` for
+reasoning mode.
 
 The same pattern works for any hosted provider that accepts OpenAI-style
 `messages` with image data URLs. Use the provider’s exact vision model ID. A
@@ -386,15 +434,27 @@ Important:
   also be configured as parts or anchors.
 - Each configured part class has its own state, baseline, cooldown, and events.
 
-To print the model’s class names without starting the pipeline:
+To print the model’s class names without starting the pipeline, use this
+Windows PowerShell-compatible snippet (replace the model path):
+
+```powershell
+@'
+from ultralytics import YOLO
+
+model = YOLO(r"models\yolo.pt")   # use your real local path
+print(model.names)
+'@ | python -
+```
+
+On macOS/Linux the equivalent one-liner is:
 
 ```bash
-python - <<'PY'
-from ultralytics import YOLO
-model = YOLO("models/yolo.pt")   # use your real local path
-print(model.names)
-PY
+python -c 'from ultralytics import YOLO; print(YOLO("models/yolo.pt").names)'
 ```
+
+At detector startup the application now checks every configured part, anchor,
+and occluder class against `model.names` and fails with an actionable
+`DetectorError` listing both the missing and available names.
 
 ---
 
@@ -418,8 +478,20 @@ or:
 python main.py --source ./samples/removal_test.mp4 --env .env
 ```
 
-At end of file the CLI drains all pending VLM verifications, writes final
-events, prints a state summary, and exits.
+Local files default to synchronous VLM waiting: when a frame dispatches an
+attempt, its result is applied before the next frame, so `UNCERTAIN` or
+VLM-`PRESENT` retries can use later frames in the same video. At end of file
+the CLI drains any remaining jobs, writes final events, prints a state summary,
+and exits.
+
+For faster offline processing without in-video retries, opt into async mode:
+
+```bash
+python -m part_removal --source ./samples/removal_test.mp4 --async-vlm
+```
+
+`--sync-vlm` forces the deterministic behavior on any source type. These flags
+are mutually exclusive.
 
 ### Webcam
 
@@ -427,7 +499,9 @@ events, prints a state summary, and exits.
 python -m part_removal --source 0 --show
 ```
 
-Press `q` in the preview to quit. Pending VLM requests are drained on exit.
+Live sources default to asynchronous VLM calls, and a background grabber keeps
+only the latest camera frame so inference does not fall behind. Press `q` in
+the preview to quit. Pending VLM requests are drained on exit.
 
 ### RTSP / HTTP stream
 
@@ -486,7 +560,9 @@ declaring a removal.
 - Excessive blur from camera motion is rejected, not compensated for. That is
   intentional: a blurred missing screw is not evidence of removal.
 - All quality is measured on the zoomed anchor crop; the padding influences the
-  measured area.
+  measured area. The crop is resized to a 256 px reference width before the
+  Laplacian is computed, so moving the camera closer or farther does not by
+  itself shift the score.
 
 ### `MIN_PRESENT_FRAMES`
 
@@ -518,13 +594,51 @@ declaring a removal.
 - If your local VLM is consistently overconfident, increase this and/or improve
   crop quality. Do not lower it just to get more confirmations.
 
+### `VLM_MAX_TOKENS`
+
+- Default `512`; when `VLM_REASONING_EFFORT` is set and the variable is omitted,
+  the application uses `2048`.
+- Reasoning/thinking VLMs spend tokens before their final JSON. If responses
+  are truncated or parse as `invalid_json`, raise this to `2048`–`4096`.
+- A truncated answer always becomes `UNCERTAIN`; it never confirms a removal.
+
+### `VLM_MAX_IMAGE_EDGE`
+
+- Default `768`. Both crops are downscaled proportionally only when their
+  longest edge exceeds the limit.
+- Lower it (`512` or `640`) for small-context llama.cpp servers or slow links.
+- Raise it for very detailed parts, but check the server's image/token limits.
+- Set `0` to send crops at their native size.
+
+### `MAX_WINDOW_GAP_SEC`
+
+- Default `5.0`. During a pan-away, blur, or occlusion no qualifying frames
+  reach the state machine. When the next usable frame arrives after a longer
+  gap, partial `MIN_PRESENT_FRAMES` / `MIN_ABSENT_FRAMES` evidence is discarded.
+- This prevents a glitch frame after a long pan-away from completing a stale
+  absence window and sending old `after.jpg` evidence to the VLM.
+- `0` disables expiry and restores the old behavior. A locked `PRESENT` state
+  is never reset by a gap.
+
+### VLM waiting mode
+
+- Local files default to synchronous waiting so retries are deterministic and
+  visible within the same clip.
+- Webcams and RTSP/HTTP streams default to asynchronous waiting so capture and
+  YOLO never block on HTTP. Use `--sync-vlm` only if losing live frames is
+  acceptable.
+- Use `--async-vlm` on files when throughput matters more than same-clip
+  retries; all jobs are still drained at EOF.
+
 ### Other useful adjustments
 
 - `MIN_ANCHOR_BOX_PX`: raise to at least 48–96 for stable zoomed evidence.
 - `MAX_OCCLUSION_OVERLAP`: lower to be stricter about hands/tools; `0.10`–`0.20`
-  is a good starting range.
-- `VERIFY_COOLDOWN_SEC`: raise for slow or flaky VLMs. Retries use a fresh clean
-  absence window after the cooldown.
+  is a good starting range. The union of all occluder boxes is compared with
+  the padded anchor crop, not just the single largest box.
+- `VERIFY_COOLDOWN_SEC`: raise for slow or flaky VLMs. The cooldown applies
+  after both `UNCERTAIN` and a confident VLM `present`, preventing repeated
+  server/disk churn when YOLO temporarily misses the part.
 - `YOLO_CONF_THRESHOLD`: raising reduces spurious anchors/parts but may cause
   the anchor to disappear and frames to be skipped. The moving-camera safety
   rule then prevents false removal confirmation.
@@ -601,13 +715,22 @@ Covered scenarios include:
 - Happy path `UNKNOWN → PRESENT → CANDIDATE_REMOVED → VERIFYING →
   CONFIRMED_REMOVED` plus saved crops and JSONL.
 - Moving-camera pan-away with no VLM calls and no removal trigger.
-- Hand/tool occlusion filtering.
-- Blur filtering and sharpest before/after crop selection.
-- VLM `present` disagreement.
+- Stale evidence expiry after `MAX_WINDOW_GAP_SEC`, while a locked `PRESENT`
+  state survives a long pan-away.
+- Hand/tool occlusion filtering, including combined multi-occluder union
+  coverage over the padded anchor.
+- Scale-normalized sharpness and blur filtering.
+- Sharpest before/after crop selection and current-frame event ordering.
+- VLM `present` disagreement with cooldown-gated retry.
 - VLM `uncertain`/timeout behavior with cooldown-gated retry.
+- Synchronous file-mode retries vs. asynchronous capture behavior.
 - Multiple parts tracked independently in one stream.
+- Detector startup rejection of class names missing from `model.names`.
+- Interleaved BEFORE/AFTER labels, token limit, image-edge downscaling, and
+  empty API-key authentication behavior.
 - Missing YOLO weights producing an actionable `.env` error.
 - Robust JSON parsing and real HTTP timeout handling (mocked transport).
+- Monotonic file timestamps and latest-frame live grabber behavior.
 - `.env.example` validation and `--validate-config`.
 
 Manual validation of the example environment:
@@ -639,6 +762,14 @@ weights.
 - Check the overlay/HUD quality reason (`anchor_not_visible`,
   `anchor_too_small`, `anchor_occluded`, `anchor_blurry`).
 
+### `Configured YOLO class name(s) not present in the loaded model`
+
+The detector now fails fast with a list of missing and available class names.
+Copy the exact names from `model.names` into `PART_ANCHOR_MAP` /
+`OCCLUDER_CLASSES`. Use the PowerShell snippet in
+[Mapping YOLO classes](#mapping-yolo-classes) to print them. An empty
+`model.names` table is tolerated for custom exports that do not publish names.
+
 ### Everything stays `UNCERTAIN`
 
 This is the safe failure mode. Common causes:
@@ -647,6 +778,9 @@ This is the safe failure mode. Common causes:
 - Before/after crops are too small, blurry, or show different areas.
 - Lighting/angle changes too extreme for the VLM.
 - `VLM_MIN_CONFIDENCE` too high for your model.
+- The response is truncated before its JSON (raise `VLM_MAX_TOKENS`, especially
+  with reasoning enabled), or the server rejects an oversized image (lower
+  `VLM_MAX_IMAGE_EDGE`).
 - The VLM is returning prose or malformed JSON; inspect `events.jsonl` and the
   `vlm_verification` reasons. The parser accepts markdown fences and surrounding
   prose but requires a `verdict` object.
@@ -657,10 +791,25 @@ quality and VLM manually.
 
 ### VLM `present` disagreements
 
-The state machine returns to `PRESENT` and waits for a new absence window. If
-false part detections are appearing, inspect `PART_ANCHOR_MAP`, detection
-confidence, and crop padding. A part merely leaving its old spot but still
-visible elsewhere on the anchor is intentionally reported as present.
+The state machine returns to `PRESENT`, applies `VERIFY_COOLDOWN_SEC`, and waits
+for a new absence window. If false part detections are appearing, inspect
+`PART_ANCHOR_MAP`, detection confidence, and crop padding. A part merely leaving
+its old spot but still visible elsewhere on the anchor is intentionally reported
+as present.
+
+### Local file processing pauses on some frames
+
+That is synchronous file mode waiting for the VLM attempt so retries can happen
+within the same clip. It is the default for determinism. Use `--async-vlm` for
+throughput; results are then applied as they complete and drained at EOF.
+
+### Live preview lags behind the camera
+
+Live sources use a background grabber that discards intermediate frames and
+keeps the newest one. If inference is still slower than real time, the preview
+shows the current frame with some frames skipped, rather than accumulating a
+multi-second delay. Reduce input resolution/model size if every frame must be
+processed.
 
 ### `--show` fails on a server
 
@@ -685,10 +834,13 @@ That is expected when the VLM says `present`/`uncertain` or confidence is below
 - A removed part can be replaced instantly by an identical part between the
   absence window and confirmation; the pipeline confirms the observed temporal
   event, not the physical identity of the object.
-- VLM latency does not block capture, but it can mean confirmation arrives a
-  few frames later. File mode explicitly waits for all in-flight calls at EOF.
-- Local video timestamps drive cooldown and event source times; live sources use
-  elapsed wall time.
+- Live capture never waits on VLM latency, but slow inference can skip frames
+  because the grabber intentionally retains only the newest image. File mode
+  defaults to synchronous waiting; `--async-vlm` applies results as they finish
+  and drains all calls at EOF.
+- Local video timestamps drive cooldown and event source times. They are
+  clamped to be monotonically non-decreasing when container timestamps dip near
+  B-frames or EOF. Live sources use elapsed wall time.
 - No single-view system can guarantee physical removal under adversarial
   conditions. Use appropriate lighting, mounting, and a VLM tuned for your
   hardware and parts. Always retain `events.jsonl` and comparison images for

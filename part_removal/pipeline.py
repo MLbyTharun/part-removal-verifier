@@ -55,10 +55,12 @@ class PartRemovalPipeline:
         run_id: str | None = None,
         echo_status: bool = True,
         max_vlm_workers: int = 2,
+        sync_vlm: bool = False,
         source_description: str | None = None,
         output_manager: OutputManager | None = None,
     ) -> None:
         self.config = config
+        self.sync_vlm = sync_vlm
         # Construct the real detector before creating output artifacts so a
         # missing model fails cleanly without leaving junk run directories.
         self.detector = detector if detector is not None else UltralyticsDetector(config)
@@ -82,6 +84,7 @@ class PartRemovalPipeline:
                 min_present_frames=config.min_present_frames,
                 min_absent_frames=config.min_absent_frames,
                 verify_cooldown_sec=config.verify_cooldown_sec,
+                max_window_gap_sec=config.max_window_gap_sec,
             )
             for part_name, anchor_name in config.part_anchor_map.items()
         }
@@ -125,7 +128,12 @@ class PartRemovalPipeline:
         frame_index: int,
         timestamp: float,
     ) -> None:
-        """Analyze one frame without blocking on VLM HTTP calls."""
+        """Analyze one frame and optionally wait for its VLM verification.
+
+        Async mode (live sources) never waits on HTTP. Sync mode (local video
+        by default) drains immediately after dispatching a job so retries can
+        happen on later frames and offline runs are deterministic.
+        """
 
         if self._finished:
             raise RuntimeError("Pipeline is already finished.")
@@ -223,6 +231,16 @@ class PartRemovalPipeline:
 
             if update.job is not None:
                 self._dispatch_verification(update.job)
+                if self.sync_vlm:
+                    # Local video read-ahead would otherwise finish before a
+                    # 2-5 s VLM reply, hiding PRESENT/UNCERTAIN outcomes and
+                    # preventing retries on later frames. Drain the just-
+                    # dispatched attempt before advancing to the next frame.
+                    self._collect_completed(
+                        wait=True,
+                        now=float(timestamp),
+                        frame_index=frame_index,
+                    )
 
             hud_entries.append(
                 HUDEntry(

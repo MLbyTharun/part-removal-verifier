@@ -24,7 +24,43 @@ def test_env_example_loads_and_has_expected_defaults() -> None:
     assert config.min_absent_frames == 6
     assert config.vlm_min_confidence == pytest.approx(0.75)
     assert config.vlm_chat_completions_url.endswith("/v1/chat/completions")
+    assert config.vlm_max_tokens == 512
+    assert config.vlm_max_image_edge == 768
+    assert config.max_window_gap_sec == pytest.approx(5.0)
     assert config.vlm_api_key not in str(config.masked_summary())
+
+
+def test_reasoning_defaults_to_larger_token_budget_and_empty_key(
+    tmp_path: Path,
+) -> None:
+    env_file = tmp_path / "reasoning.env"
+    env_file.write_text(
+        "\n".join(
+            [
+                f"YOLO_MODEL_PATH={tmp_path / 'model.pt'}",
+                'PART_ANCHOR_MAP={"screw_a": "bracket_a"}',
+                "VLM_BASE_URL=http://localhost:8000/v1",
+                "VLM_MODEL=reasoning-vlm",
+                "VLM_REASONING_EFFORT=low",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    config = load_config(env_file)
+
+    assert config.vlm_api_key == ""
+    assert config.vlm_max_tokens == 2048
+    assert config.vlm_max_image_edge == 768
+    assert config.max_window_gap_sec == pytest.approx(5.0)
+
+    explicit = env_file.with_name("explicit.env")
+    explicit.write_text(
+        env_file.read_text(encoding="utf-8") + "VLM_MAX_TOKENS=900\n",
+        encoding="utf-8",
+    )
+    assert load_config(explicit).vlm_max_tokens == 900
 
 
 def test_validate_config_cli_works_against_env_example(

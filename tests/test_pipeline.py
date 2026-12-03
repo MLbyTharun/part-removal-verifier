@@ -606,6 +606,89 @@ def test_live_processing_is_non_blocking_and_finish_drains_vlm(
     assert events[-1]["states"][PART_CLASS] == "CONFIRMED_REMOVED"
 
 
+def test_sync_vlm_retries_on_later_frames_but_async_waits(
+    config_factory,
+) -> None:
+    config = config_factory(
+        min_present_frames=2,
+        min_absent_frames=2,
+        verify_cooldown_sec=0.0,
+    )
+    sequence = [
+        [anchor_detection(), part_detection()],
+        [anchor_detection(), part_detection()],
+        [anchor_detection()],
+        [anchor_detection()],
+        [anchor_detection()],
+        [anchor_detection()],
+    ]
+
+    sync_verifier = FakeVLMVerifier(
+        [
+            VLMResult.uncertain("First attempt timed out.", error="timeout"),
+            VLMResult("removed", 0.92, "Absent on the retry."),
+        ]
+    )
+    sync_pipeline = PartRemovalPipeline(
+        config,
+        detector=ScriptedDetector(sequence),
+        verifier=sync_verifier,
+        run_id="sync-file",
+        echo_status=False,
+        sync_vlm=True,
+    )
+    run_sequence(sync_pipeline, sequence)
+    sync_pipeline.finish()
+
+    # The first uncertain result is applied before the next frame, so frames
+    # 3-4 form a fresh absence window and retry within the same video.
+    assert sync_verifier.calls == [PART_CLASS, PART_CLASS]
+    assert (
+        sync_pipeline.machines[PART_CLASS].state
+        == PartState.CONFIRMED_REMOVED
+    )
+
+    release = threading.Event()
+
+    class SlowVerifier(BaseVLMVerifier):
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def verify(
+            self,
+            before_image: np.ndarray,
+            after_image: np.ndarray,
+            *,
+            part_name: str,
+            anchor_class: str,
+        ) -> VLMResult:
+            self.calls += 1
+            release.wait(timeout=2.0)
+            return VLMResult.uncertain(
+                "Pending during capture.", error="timeout"
+            )
+
+    async_verifier = SlowVerifier()
+    async_pipeline = PartRemovalPipeline(
+        config,
+        detector=ScriptedDetector(sequence),
+        verifier=async_verifier,
+        run_id="async-file",
+        echo_status=False,
+        sync_vlm=False,
+    )
+    run_sequence(async_pipeline, sequence)
+    assert async_pipeline.machines[PART_CLASS].state == PartState.VERIFYING
+
+    release.set()
+    async_pipeline.finish()
+
+    assert async_verifier.calls == 1
+    assert (
+        async_pipeline.machines[PART_CLASS].state == PartState.UNCERTAIN
+    )
+
+
 def test_missing_yolo_weights_fails_with_actionable_message(
     config_factory,
     tmp_path: Path,
